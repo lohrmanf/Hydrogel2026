@@ -1,0 +1,829 @@
+---
+title: "Deseq2"
+output: html_document
+date: "2024-05-07"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+library(DESeq2)
+library(tidyverse)
+library(pheatmap)
+library(readxl)
+library(RColorBrewer)
+library(viridis)
+library(EnhancedVolcano)
+library(ComplexHeatmap)
+library(apeglm)
+library(stats)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(DOSE)
+library(AnnotationDbi)
+library(GO.db)
+library(tools)
+
+dir <- "Results"
+dir.deg <- "Results/DEG"
+dir.nc <- "Results/NC"
+dir.vo <- "Results/Volcanos"
+dir.gse <- "Results/GSEA"
+dir.hm <- "Results/Heatmaps"
+
+conditions_order <- c("Soft_stim", "Stiff_stim", "2D_stim", "Soft_ctrl", "Stiff_ctrl", "Stiff_ctrl_MMPi", "2D_ctrl")
+custom_labels <- c("Soft-stim", "Stiff-stim", "2D-stim", "Soft-ctrl", "Stiff-ctrl", "Stiff-ctrl-MMPi", "2D-ctrl")
+custom_colors <- c("#264653", "#2a9d8f", "#e9c46a", "#f4a261", "#e76f51", "#ec8c74", "#f0a390")
+names(custom_colors) <- conditions_order
+
+```
+
+#create deseq object
+```{r}
+df <- read_excel("raw_counts_final.xlsx")
+
+df <- df[!duplicated(df$gene), ]
+
+#remove genes:
+non_functional_patterns <- c("^Gm", "...Rik$", "^RP", "^ERCC-", "^MIR", "^LINC", "^SNORD", "^mt-", "^NA")
+df <- df[!grepl(paste(non_functional_patterns, collapse="|"), df$gene), ]
+
+countData <- as.data.frame(df[, 3:23])
+
+rownames(countData)<- df$gene
+
+conditions <- rep(conditions_order, each=3)
+
+colData <- data.frame(condition = conditions)
+
+# Convert to DESeq2
+dds <- DESeqDataSetFromMatrix(countData = countData,
+                              colData = colData,
+                              design = ~ condition)
+
+#normalization
+dds_n <- DESeq(dds)
+
+summary(results(dds_n))
+plotDispEsts(dds_n)
+
+saveRDS(dds_n, file = "dds_n.rds")
+
+```
+
+
+#normalized counts
+```{r}
+dds_n <- readRDS("dds_n.rds")
+
+conditions <- colData(dds_n)$condition
+
+unique_conditions <- unlist(sapply(unique(conditions), function(cond) {
+    paste(cond, 1:sum(conditions == cond), sep = "-")
+}))
+
+normalized_counts <- counts(dds_n, normalized = TRUE)
+
+colnames(normalized_counts) <- unique_conditions
+
+write.csv(normalized_counts, paste0(dir, "/normalized_counts.csv"))
+```
+
+
+#plots for normalized counts
+```{r}
+gene_of_interest <- "Egr1"
+
+gene_counts <- normalized_counts[gene_of_interest, ]
+
+plot_data <- data.frame(
+  Condition = rep(colData(dds_n)$condition, each=length(gene_counts)/length(colData(dds_n)$condition)),
+  Replicate = factor(rep(1:3, length(gene_counts)/3)),
+  Counts = gene_counts
+)
+
+plot_data$Condition <- factor(plot_data$Condition, levels = conditions_order)
+
+mean_counts <- plot_data %>%
+  group_by(Condition) %>%
+  summarise(MeanCounts = mean(Counts))
+
+p <- ggplot() +
+  geom_bar(data = mean_counts, aes(x=Condition, y=MeanCounts), stat="identity", position=position_dodge(), fill=NA, color="black") +
+  geom_point(data = plot_data, aes(x=Condition, y=Counts, color=Condition), position=position_jitterdodge(dodge.width=0.8), size=3) +
+  scale_color_manual(values = custom_colors) +
+  scale_x_discrete(labels = custom_labels) +
+  labs(title= paste0("Expression of ", gene_of_interest), x="Condition", y="Normalized Counts") +
+  theme_minimal()+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p
+ggsave(paste0(dir.nc, "/", gene_of_interest, ".png"), height=3, width=4, dpi=600)
+```
+
+#gene expressions as function
+```{r}
+plot_gene_expression <- function(genes, normalized_counts) {
+  
+  for (gene_of_interest in genes) {
+    
+    gene_counts <- normalized_counts[gene_of_interest, ]
+    
+    plot_data <- data.frame(
+      Condition = rep(colData$condition, each = length(gene_counts) / length(colData$condition)),
+      Replicate = factor(rep(1:3, length(gene_counts) / 3)),
+      Counts = gene_counts
+    )
+    
+    plot_data$Condition <- factor(plot_data$Condition, levels = conditions_order)
+    
+    mean_counts <- plot_data %>%
+      group_by(Condition) %>%
+      summarise(MeanCounts = mean(Counts))
+    
+    p <- ggplot() +
+      geom_bar(data = mean_counts, aes(x = Condition, y = MeanCounts), stat = "identity", position = position_dodge(), fill = NA, color = "black") +
+      geom_point(data = plot_data, aes(x = Condition, y = Counts, color = Condition), position = position_jitterdodge(dodge.width = 0.8), size = 3) +
+      scale_color_manual(values = custom_colors) +
+      scale_x_discrete(labels = custom_labels) +
+      labs(title = paste0("Expression of ", gene_of_interest), x = "Condition", y = "Normalized Counts") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position="none")
+    
+    ggsave(paste0(dir.nc, "/", gene_of_interest, ".png"), plot = p, height = 3, width = 3, dpi = 600)
+  }
+}
+
+```
+
+```{r}
+genes <- c("Prdm1") 
+"Irf4", "Nos2", "Arg1", "Il1b", "Il6", "Ifngr1", "Ifnar1", "Tnf", "Tlr4", "Nlrp3", "Il12a", "Ly6c2", "Csf2rb", "Cd74", "Ccr2", "Il10", "Cd4", "Enpp2", "Lyve1", "Mrc1", "Osgin1")
+plot_gene_expression(genes, normalized_counts)
+```
+
+#shrinkage comparison
+```{r}
+dds_n <- readRDS("dds_n.rds")
+
+dds_n$condition <- relevel(dds_n$condition, ref="D")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+# without shrinkage
+resDE <- results(dds_n, name="condition_E_vs_D")
+signif_DE <- resDE[!is.na(resDE$padj) & resDE$padj < 0.05, ]
+
+# get shrunken log2 fold changes
+resDE_shrunk <- lfcShrink(dds_n, coef="condition_E_vs_D", type="apeglm")
+signif_DE_shrunk <- resDE_shrunk[!is.na(resDE_shrunk$padj) & resDE_shrunk$padj < 0.05, ]
+
+#p value distribution
+hist(resDE_shrunk$pvalue, breaks=50, main="Histogram of P-values")
+hist(resDE_shrunk$padj, breaks=50, main="Histogram of P-values")
+
+# Compare
+signif_DE$log2FoldChange <- data.frame(Gene = row.names(signif_DE), Log2FoldChange = signif_DE$log2FoldChange)
+signif_DE_shrunk$log2FoldChange <- data.frame(Gene = row.names(signif_DE_shrunk), Log2FoldChange = signif_DE_shrunk$log2FoldChange)
+
+merged_data <- merge(signif_DE$log2FoldChange, signif_DE_shrunk$log2FoldChange, by="Gene", suffixes=c("_Original", "_Shrunk"))
+
+rownames(merged_data) <- merged_data$Gene
+merged_data <- merged_data[, -1]  
+
+print(merged_data)
+```
+
+#DEG - single comparisons
+```{r}
+dds_n <- readRDS("dds_n.rds")
+
+#ref="Soft-stim"
+dds_n$condition <- relevel(dds_n$condition, ref="Soft_stim")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+#condition_2D.stim_vs_Soft.stim
+res <- results(dds_n, name="condition_2D_stim_vs_Soft_stim")
+comp <- lfcShrink(dds_n, coef="condition_2D_stim_vs_Soft_stim", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/2D_stim_vs_Soft_stim.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_2D_stim_vs_Soft_stim.csv"))
+
+#condition_Stiff.stim_vs_Soft.stim
+res <- results(dds_n, name="condition_Stiff_stim_vs_Soft_stim")
+comp <- lfcShrink(dds_n, coef="condition_Stiff_stim_vs_Soft_stim", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/Stiff_stim_vs_Soft_stim.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_Stiff_stim_vs_Soft.csv"))
+
+#condition_Soft.ctrl_vs_Soft.stim
+res <- results(dds_n, name="condition_Soft_ctrl_vs_Soft_stim")
+comp <- lfcShrink(dds_n, coef="condition_Soft_ctrl_vs_Soft_stim", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/Soft_ctrl_vs_Soft_stim.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_Soft_ctrl_vs_Soft_stim.csv"))
+
+
+#ref="Stiff-stim"
+dds_n$condition <- relevel(dds_n$condition, ref="Stiff_stim")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+#condition_2D.stim_vs_Stiff.stim
+res <- results(dds_n, name="condition_2D_stim_vs_Stiff_stim")
+comp <- lfcShrink(dds_n, coef="condition_2D_stim_vs_Stiff_stim", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/2D_stim_vs_Stiff_stim.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_2D_stim_vs_Stiff_stim.csv"))
+
+#condition_Stiff.ctrl_vs_Stiff.stim
+res <- results(dds_n, name="condition_Stiff_ctrl_vs_Stiff_stim")
+comp <- lfcShrink(dds_n, coef="condition_Stiff_ctrl_vs_Stiff_stim", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/Stiff_ctrl_vs_Stiff_stim.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_Stiff_ctrl_vs_Stiff_stim.csv"))
+
+
+#ref="Soft-ctrl"
+dds_n$condition <- relevel(dds_n$condition, ref="Soft_ctrl")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+#condition_Stiff.ctrl_vs_Soft.ctrl
+res <- results(dds_n, name="condition_Stiff_ctrl_vs_Soft_ctrl")
+comp <- lfcShrink(dds_n, coef="condition_Stiff_ctrl_vs_Soft_ctrl", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/Stiff_ctrl_vs_Soft_ctrl.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_Stiff_ctrl_vs_Soft_ctrl.csv"))
+
+#condition_2D.ctrl_vs_Soft.ctrl
+res <- results(dds_n, name="condition_2D_ctrl_vs_Soft_ctrl")
+comp <- lfcShrink(dds_n, coef="condition_2D_ctrl_vs_Soft_ctrl", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/2D_ctrl_vs_Soft_ctrl.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_2D_ctrl_vs_Soft_ctrl.csv"))
+
+
+
+#ref="Stiff-ctrl"
+dds_n$condition <- relevel(dds_n$condition, ref="Stiff_ctrl")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+#condition_2D.ctrl_vs_Stiff.ctrl
+res <- results(dds_n, name="condition_2D_ctrl_vs_Stiff_ctrl")
+comp <- lfcShrink(dds_n, coef="condition_2D_ctrl_vs_Stiff_ctrl", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/2D_ctrl_vs_Stiff_ctrl.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_2D_ctrl_vs_Stiff_ctrl.csv"))
+
+#condition_Stiff.ctrl.MMPi_vs_Stiff.ctrl
+res <- results(dds_n, name="condition_Stiff_ctrl_MMPi_vs_Stiff_ctrl")
+comp <- lfcShrink(dds_n, coef="condition_Stiff_ctrl_MMPi_vs_Stiff_ctrl", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/Stiff_ctrl_MMPi_vs_Stiff_ctrl.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_Stiff_ctrl_MMPi_vs_Stiff_ctrl.csv"))
+
+#ref="2D-ctrl"
+dds_n$condition <- relevel(dds_n$condition, ref="2D_ctrl")
+dds_n <- DESeq(dds_n)
+resultsNames(dds_n)
+
+#condition_2D.stim_vs_2D.ctrl
+res <- results(dds_n, name="condition_2D_stim_vs_2D_ctrl")
+comp <- lfcShrink(dds_n, coef="condition_2D_stim_vs_2D_ctrl", type="apeglm")
+saveRDS(comp, paste0(dir.deg, "/2D_stim_vs_2D_ctrl.rds"))
+signif_comp <- comp[!is.na(comp$padj) & comp$padj < 0.05, ]
+write.csv(signif_comp, file = paste0(dir.deg, "/signif_2D_stim_vs_2D_ctrl.csv"))
+```
+
+#Heatmaps from GO terms with variable image size
+```{r}
+createHeatmapGO <- function(go_id, condition_prefixes) {
+    genes_oi <- AnnotationDbi::select(org.Mm.eg.db, 
+                                      keys = go_id, 
+                                      columns = c("SYMBOL", "GENENAME"), 
+                                      keytype = "GO")
+    valid_genes <- genes_oi$SYMBOL[genes_oi$SYMBOL %in% rownames(normalized_counts)]
+    valid_genes <- unique(valid_genes)
+    
+    if (length(valid_genes) == 0) {
+        message("No valid genes found for GO term: ", go_id)
+        return(NULL)
+    }
+    
+    selected_conditions <- grep(paste0("^", paste(condition_prefixes, collapse = "|"), "-\\d+$"), colnames(normalized_counts), value = TRUE)
+    
+    go_term_name <- Term(GOTERM[[go_id]])
+    go_term_name <- tools::toTitleCase(go_term_name)
+    sub <- normalized_counts[valid_genes, selected_conditions]
+    sub_z <- t(scale(t(sub)))
+    sub_z <- sub_z[!rowSums(is.na(sub_z) | is.nan(sub_z)) > 0, ]
+    
+    # Order genes based on the mean expression of the first three columns
+    mean_expression <- rowMeans(sub_z[, 1:3])
+    ordered_indices <- order(mean_expression, decreasing = TRUE)
+    sub_z <- sub_z[ordered_indices, ]
+    
+    # Determine image size based on the number of rows
+    n_rows <- nrow(sub_z)
+    height <- min(120 + n_rows * 12, 800)
+    width <- 60 + ncol(sub_z) * 35
+    
+    # Determine which labels to show based on the number of rows
+    row_labels <- rownames(sub_z)
+    if (n_rows > 75) {
+        skip_count <- ceiling(n_rows / 75)
+        for (i in 1:n_rows) {
+            if ((i - 1) %% skip_count != 0) {
+                row_labels[i] <- ""
+            }
+        }
+    }
+    
+    prefix_string <- paste(condition_prefixes, collapse = "_")
+    filename_string <- gsub("[:/]", "_", paste(go_term_name, prefix_string, sep = "_"))
+    
+    png(paste0(dir.hm, "/", filename_string, ".png"), width = width, height = height)
+    
+    hm <- Heatmap(sub_z, name = "Z-score", 
+                  cluster_rows = FALSE, cluster_columns = FALSE, 
+                  row_labels = row_labels,
+                  col = colorRampPalette(rev(brewer.pal(n = 11, name = "RdYlBu")))(100),
+                  column_title = go_term_name)
+    draw(hm)
+    dev.off()
+}
+```
+
+# Define GO list and call function  
+```{r}
+GO.list <- c(
+  "GO:0050982", "GO:0006955", "GO:0007229", "GO:0085029", "GO:0007160",
+  "GO:0040011", "GO:0010591", "GO:0008064", "GO:0043276", "GO:0031589", 
+  "GO:0034446", "GO:0007015", "GO:0030036", "GO:0007155", "GO:0030334", "GO:0050900", "GO:0007156", "GO:0072676", "GO:0007165", "GO:0032964", "GO:0002526", "GO:0050728")
+
+for (go_id in GO.list) {
+    createHeatmapGO(go_id, c("Soft_stim", "Stiff_stim", "2D_stim"))
+}
+
+for (go_id in GO.list) {
+    createHeatmapGO(go_id, c("Soft_ctrl", "Stiff_ctrl", "2D_ctrl"))
+}
+
+for (go_id in GO.list) {
+    createHeatmapGO(go_id, c("Soft_stim", "2D_stim"))
+}
+
+for (go_id in GO.list) {
+    createHeatmapGO(go_id, c("Soft_ctrl", "2D_ctrl"))
+}
+
+for (go_id in GO.list) {
+    createHeatmapGO(go_id, c("Stiff_ctrl", "Stiff_ctrl_MMPi"))
+}
+```
+
+#heatmap from gene list
+```{r}
+createHeatmapFromGenes <- function(genes_oi, normalized_counts) {
+    genes_oi <- as.vector(genes_oi)
+    
+    sub <- normalized_counts[genes_oi, colnames(normalized_counts), drop = FALSE]
+    
+    sub_z <- t(scale(t(sub)))
+    sub_z <- sub_z[!rowSums(is.na(sub_z) | is.nan(sub_z)) > 0, ]
+    
+    # Order genes based on the mean expression
+    mean_expression <- rowMeans(sub_z[, 7:9])
+    ordered_indices <- order(mean_expression, decreasing = TRUE)
+    sub_z <- sub_z[ordered_indices, ]
+    
+    # Determine image size based on the number of rows
+    n_rows <- nrow(sub_z)
+    height <- min(120 + n_rows * 10, 1000)
+    width <- 340
+    
+    # Determine which labels to show based on the number of rows
+    row_labels <- rownames(sub_z)
+    if (n_rows > 85) {
+        skip_count <- ceiling(n_rows / 85)
+        for (i in 1:n_rows) {
+            if ((i - 1) %% skip_count != 0) {
+                row_labels[i] <- ""
+            }
+        }
+    }
+    
+    gene_names_for_filename <- paste(head(genes_oi, 4), collapse = "_")
+    filename_string <- paste("Heatmap", gene_names_for_filename, sep = "_")
+    output_file <- paste0(dir.hm, "/", filename_string, ".png")
+    
+    column_labels <- rep("", ncol(sub_z))
+    column_labels[c(2, 5, 8)] <- custom_labels
+    
+    png(output_file, width = width, height = height)
+    
+    hm <- Heatmap(sub_z, name = "Z-score", 
+                  cluster_rows = FALSE, cluster_columns = FALSE, 
+                  row_labels = row_labels,
+                  column_labels = column_labels,
+                  column_names_rot = 45,
+                  col = colorRampPalette(rev(brewer.pal(n = 11, name = "RdYlBu")))(100))
+    draw(hm)
+    dev.off()
+    
+    message("Heatmap saved to: ", output_file)
+}
+```
+
+```{r}
+createHeatmapFromGenes <- function(genes_oi, normalized_counts, custom_labels, selected_conditions) {
+    # Ensure genes of interest and conditions are vectors
+    genes_oi <- as.vector(genes_oi)
+    selected_conditions <- as.vector(selected_conditions)
+    
+    # Check if all genes_oi are in the rownames of normalized_counts
+    missing_genes <- setdiff(genes_oi, rownames(normalized_counts))
+    if (length(missing_genes) > 0) {
+        stop("The following genes are not found in normalized_counts: ", paste(missing_genes, collapse = ", "))
+    }
+    
+    # Check if all selected_conditions are in the colnames of normalized_counts
+    missing_conditions <- setdiff(selected_conditions, colnames(normalized_counts))
+    if (length(missing_conditions) > 0) {
+        stop("The following conditions are not found in normalized_counts: ", paste(missing_conditions, collapse = ", "))
+    }
+    
+    # Subset the normalized counts based on genes of interest and selected conditions
+    sub <- normalized_counts[genes_oi, selected_conditions, drop = FALSE]
+    
+    # Z-score scaling per gene
+    sub_z <- t(scale(t(sub)))
+    sub_z <- sub_z[!rowSums(is.na(sub_z) | is.nan(sub_z)) > 0, ]
+    
+    # Order genes based on the mean expression in the last three columns
+    last_three_cols_expression <- rowMeans(sub_z[, (ncol(sub_z)-2):ncol(sub_z)])
+    ordered_indices <- order(last_three_cols_expression, decreasing = TRUE)
+    sub_z <- sub_z[ordered_indices, ]
+    
+    # Determine image size based on the number of rows and columns
+    n_rows <- nrow(sub_z)
+    n_cols <- ncol(sub_z)
+    
+    # Adjust height dynamically based on the number of rows
+    height <- min(100 + n_rows * 10, 1000)
+    width <- min(140 + n_cols * 10, 1000)  
+    
+    # Determine which row labels to show based on the number of rows
+    row_labels <- rownames(sub_z)
+    if (n_rows > 85) {
+        skip_count <- ceiling(n_rows / 85)
+        for (i in 1:n_rows) {
+            if ((i - 1) %% skip_count != 0) {
+                row_labels[i] <- ""
+            }
+        }
+    }
+    
+    # Define file naming structure
+    gene_names_for_filename <- paste(head(genes_oi, 4), collapse = "_")
+    filename_string <- paste("Heatmap", gene_names_for_filename, sep = "_")
+    output_file <- paste0(dir.hm, "/", filename_string, ".png")
+    
+    # Set up column labels based on custom_labels and replicates
+    n_conditions <- length(selected_conditions)
+    n_replicates <- n_conditions / length(custom_labels)  # Assumes equal replicates per condition
+    
+    column_labels <- rep("", ncol(sub_z))
+    
+    for (i in seq_along(custom_labels)) {
+        # Calculate the middle replicate for each condition
+        middle_replicate <- ((i - 1) * n_replicates) + ceiling(n_replicates / 2)
+        column_labels[middle_replicate] <- custom_labels[i]
+    }
+    
+    # Create and save the heatmap
+    png(output_file, width = width, height = height)
+    
+    hm <- Heatmap(sub_z, name = "Z-score", 
+                  cluster_rows = FALSE, cluster_columns = FALSE, 
+                  row_labels = row_labels,
+                  column_labels = column_labels,
+                  column_names_rot = 90,
+                  col = colorRampPalette(rev(brewer.pal(n = 11, name = "RdYlBu")))(100))
+    
+    draw(hm)
+    dev.off()
+    
+    message("Heatmap saved to: ", output_file)
+}
+
+
+```
+
+
+```{r}
+genes_1 <- c("Nos2", "Arg1", "Il1b", "Il6", "Ifngr1", "Ifnar1", "Tnf", "Tlr4", "Nlrp3", "Il12a", "Ly6c2", "Csf2rb", "Cd74", "Ccr2", "Il10", "Cd4", "Enpp2", "Lyve1", "Mrc1")
+
+custom_labels <- c("Soft-stim", "Stiff-stim", "2D-stim")
+selected_conditions <- c("Soft_stim-1", "Soft_stim-2", "Soft_stim-3", 
+                         "Stiff_stim-1", "Stiff_stim-2", "Stiff_stim-3", 
+                         "2D_stim-1", "2D_stim-2", "2D_stim-3")
+createHeatmapFromGenes(genes_1, normalized_counts, custom_labels, selected_conditions)
+```
+
+
+```{r}
+genes_2 <- read.csv(paste0(dir.deg, "/signif_Stiff_stim_vs_Soft_stim.csv"))
+genes_2 <- genes_2[, 1]
+
+custom_labels <- c("Soft-stim", "Stiff-stim")
+selected_conditions <- c("Soft_stim-1", "Soft_stim-2", "Soft_stim-3", 
+                         "Stiff_stim-1", "Stiff_stim-2", "Stiff_stim-3")
+createHeatmapFromGenes(genes_2, normalized_counts, custom_labels, selected_conditions)
+```
+
+
+```{r}
+genes_3 <- read.csv(paste0(dir.deg, "/signif_Stiff_ctrl_vs_Soft_ctrl.csv"))
+genes_3 <- genes_3[, 1]
+
+custom_labels <- c("Soft-ctrl", "Stiff-ctrl", "Soft-stim", "Stiff-stim")
+selected_conditions <- c("Soft_ctrl-1", "Soft_ctrl-2", "Soft_ctrl-3", 
+                         "Stiff_ctrl-1", "Stiff_ctrl-2", "Stiff_ctrl-3",
+                         "Soft_stim-1", "Soft_stim-2", "Soft_stim-3", 
+                         "Stiff_stim-1", "Stiff_stim-2", "Stiff_stim-3")
+createHeatmapFromGenes(genes_3, normalized_counts, custom_labels, selected_conditions)
+```
+
+```{r}
+subset_genes_by_variability <- function(normalized_counts, selected_conditions, variability_threshold) {
+    # Subset the normalized counts based on the selected conditions (replicates)
+  sub <- normalized_counts[genes_3,]  
+  sub <- sub[, selected_conditions, drop = FALSE]
+    
+    # Calculate the Coefficient of Variation (CV) for each gene across replicates
+    gene_variability <- apply(sub, 1, function(x) {
+        gene_mean <- mean(x, na.rm = TRUE)
+        gene_sd <- sd(x, na.rm = TRUE)
+        
+        if (gene_mean == 0) {
+            return(NA)  # Avoid division by zero
+        } else {
+            return(gene_sd / gene_mean)
+        }
+    })
+    
+    # Filter genes where the CV is below the threshold
+    selected_genes <- rownames(sub)[gene_variability < variability_threshold]
+    
+    return(selected_genes)
+}
+
+# Example usage
+selected_conditions <- c("Soft_ctrl-1", "Soft_ctrl-2", "Soft_ctrl-3")
+variability_threshold <- 0.5  # Set a threshold for acceptable variability
+
+# Get a list of genes where the variability is below the threshold
+genes_below_threshold <- subset_genes_by_variability(normalized_counts, selected_conditions, variability_threshold)
+
+# Display the selected genes
+print(genes_below_threshold)
+```
+
+
+```{r}
+custom_labels <- c("Soft-stim", "Stiff-stim", "Soft-ctrl", "Stiff-ctrl")
+selected_conditions <- c("Soft_stim-1", "Soft_stim-2", "Soft_stim-3", 
+                         "Stiff_stim-1", "Stiff_stim-2", "Stiff_stim-3",
+                         "Soft_ctrl-1", "Soft_ctrl-2", "Soft_ctrl-3", 
+                         "Stiff_ctrl-1", "Stiff_ctrl-2", "Stiff_ctrl-3")
+createHeatmapFromGenes(genes_below_threshold, normalized_counts, custom_labels, selected_conditions)
+
+```
+
+```{r}
+custom_labels <- c("Soft-ctrl", "Stiff-ctrl")
+selected_conditions <- c("Soft_ctrl-1", "Soft_ctrl-2", "Soft_ctrl-3", 
+                         "Stiff_ctrl-1", "Stiff_ctrl-2", "Stiff_ctrl-3")
+createHeatmapFromGenes(genes_below_threshold, normalized_counts, custom_labels, selected_conditions)
+```
+
+
+
+#Volcano
+```{r}
+createVolcano <- function(results, title) {
+    EnhancedVolcano(results,
+                    lab = rownames(results),
+                    x = 'log2FoldChange',
+                    y = 'padj',
+                    title = title,
+                    subtitle = '',
+                    xlab = 'Shrunk log2-fold change',
+                    ylab = expression("-Log"[10]*" P (adjusted)"),
+                    pCutoff = 0.05,
+                    FCcutoff = 0.5,
+                    col = c('grey30', 'forestgreen', 'royalblue', 'red2'))
+    
+    ggsave(paste0(dir.vo, "/Volcano_", gsub(" ", "_", title), ".png"), 
+           width = 6, height = 6, dpi = 600)
+}
+```
+
+
+#DEG files for volcano and gsea
+```{r}
+#rds_files <- list.files(dir.deg, pattern = "\\.rds$")
+
+# Reading each .rds file individually
+D_ctrl_vs_Soft_ctrl <- readRDS(paste0(dir.deg, "/2D_ctrl_vs_Soft_ctrl.rds"))
+D_ctrl_vs_Stiff_ctrl <- readRDS(paste0(dir.deg, "/2D_ctrl_vs_Stiff_ctrl.rds"))
+D_stim_vs_2D_ctrl <- readRDS(paste0(dir.deg, "/2D_stim_vs_2D_ctrl.rds"))
+D_stim_vs_Soft_stim <- readRDS(paste0(dir.deg, "/2D_stim_vs_Soft_stim.rds"))
+D_stim_vs_Stiff_stim <- readRDS(paste0(dir.deg, "/2D_stim_vs_Stiff_stim.rds"))
+Soft_ctrl_vs_Soft_stim <- readRDS(paste0(dir.deg, "/Soft_ctrl_vs_Soft_stim.rds"))
+Stiff_ctrl_MMPi_vs_Stiff_ctrl <- readRDS(paste0(dir.deg, "/Stiff_ctrl_MMPi_vs_Stiff_ctrl.rds"))
+Stiff_ctrl_vs_Soft_ctrl <- readRDS(paste0(dir.deg, "/Stiff_ctrl_vs_Soft_ctrl.rds"))
+Stiff_ctrl_vs_Stiff_stim <- readRDS(paste0(dir.deg, "/Stiff_ctrl_vs_Stiff_stim.rds"))
+Stiff_stim_vs_Soft_stim <- readRDS(paste0(dir.deg, "/Stiff_stim_vs_Soft_stim.rds"))
+```
+
+
+```{r}
+createVolcano(D_ctrl_vs_Soft_ctrl, '2D-ctrl vs Soft-ctrl')
+createVolcano(D_ctrl_vs_Stiff_ctrl, '2D-ctrl vs Stiff-ctrl')
+createVolcano(D_stim_vs_2D_ctrl, '2D-stim vs 2D-ctrl')
+createVolcano(D_stim_vs_Soft_stim, '2D-stim vs Soft-stim')
+createVolcano(D_stim_vs_Stiff_stim, '2D-stim vs Stiff-stim')
+createVolcano(Soft_ctrl_vs_Soft_stim, 'Soft-ctrl vs Soft-stim')
+createVolcano(Stiff_ctrl_MMPi_vs_Stiff_ctrl, 'Stiff-ctrl-MMPi vs Stiff-ctrl')
+createVolcano(Stiff_ctrl_vs_Soft_ctrl, 'Stiff-ctrl vs Soft-ctrl')
+createVolcano(Stiff_ctrl_vs_Stiff_stim, 'Stiff-ctrl vs Stiff-stim')
+createVolcano(Stiff_stim_vs_Soft_stim, 'Stiff-stim vs Soft-stim')
+```
+
+#all GSEA as csv
+```{r}
+createGSEA <- function(data_matrix, title) {
+  set.seed(123)
+  eg <- bitr(rownames(data_matrix), fromType = "SYMBOL", toType = "ENTREZID", OrgDb = "org.Mm.eg.db")
+  row.names(eg) <- eg$SYMBOL
+  eg$SYMBOL <- NULL
+  
+  diff_data <- merge(as.data.frame(data_matrix), eg, by = "row.names")
+  rownames(diff_data) <- diff_data$Row.names
+  diff_data$Row.names <- NULL
+
+  fc <- diff_data$log2FoldChange
+  names(fc) <- diff_data$ENTREZID
+  fc <- sort(fc, decreasing = TRUE)
+
+  gse_results <- gseGO(geneList = fc, ont = "BP", minGSSize = 10, pvalueCutoff = 0.05, verbose = TRUE, OrgDb = "org.Mm.eg.db", pAdjustMethod = "BH")
+  
+  saveRDS(gse_results, paste0(dir.gse, "/GSEA_", gsub(" ", "_", title), ".rds"))
+  
+  gse_df <- as.data.frame(gse_results@result)
+  write.csv(gse_df, paste0(dir.gse, "/GSEA_", gsub(" ", "_", title), ".csv"), row.names = FALSE)
+}
+```
+
+
+```{r}
+createGSEA(D_ctrl_vs_Soft_ctrl, '2D_ctrl vs Soft_ctrl')
+createGSEA(D_ctrl_vs_Stiff_ctrl, '2D_ctrl vs Stiff_ctrl')
+createGSEA(D_stim_vs_2D_ctrl, '2D_stim vs 2D_ctrl')
+createGSEA(D_stim_vs_Soft_stim, '2D_stim vs Soft_stim')
+createGSEA(D_stim_vs_Stiff_stim, '2D_stim vs Stiff_stim')
+createGSEA(Soft_ctrl_vs_Soft_stim, 'Soft_ctrl vs Soft_stim')
+createGSEA(Stiff_ctrl_MMPi_vs_Stiff_ctrl, 'Stiff_ctrl_MMPi vs Stiff_ctrl')
+createGSEA(Stiff_ctrl_vs_Soft_ctrl, 'Stiff_ctrl vs Soft_ctrl')
+createGSEA(Stiff_ctrl_vs_Stiff_stim, 'Stiff_ctrl vs Stiff_stim')
+createGSEA(Stiff_stim_vs_Soft_stim, 'Stiff_stim vs Soft_stim')
+
+```
+
+#GSEA plots
+```{r}
+#rds_files <- list.files(dir.gse, pattern = "\\.rds$")
+GSEA_2D_ctrl_vs_Stiff_ctrl <- readRDS(paste0(dir.gse, "/GSEA_2D-ctrl_vs_Stiff-ctrl.rds"))
+
+GSEA_2D_stim_vs_Stiff_stim <- readRDS(paste0(dir.gse, "/GSEA_2D-stim_vs_Stiff-stim.rds"))
+
+
+#terms for 2d ctrl vs stiff ctrl
+terms1 <- c(
+  "chromosome separation",
+  "translation at synapse",
+  "response to interferon-beta",
+  "mitotic sister chromatid separation",
+  "regulation of membrane potential",
+  "extracellular matrix organization",
+  "negative regulation of viral genome replication",
+  "sensory perception of mechanical stimulus",
+  "mitotic spindle organization",
+  "type I interferon-mediated signaling pathway",
+  "muscle contraction",
+  "mitochondrial ATP synthesis coupled electron transport",
+  "axonogenesis",
+  "positive regulation of interferon-beta production",
+  "antiviral innate immune response"
+)
+
+#terms for 2d stim vs stiff stim
+terms2 <- c(
+  "translation at synapse",
+  "proton motive force-driven ATP synthesis",
+  "NADH dehydrogenase complex assembly",
+  "response to interferon-beta",
+  "ribosomal large subunit biogenesis",
+  "mitotic sister chromatid separation",
+  "ATP synthesis coupled electron transport",
+  "type I interferon-mediated signaling pathway",
+  "cellular response to type I interferon",
+  "cell-cell adhesion via plasma-membrane adhesion molecules",
+  "cilium-dependent cell motility",
+  "positive regulation of interferon-beta production",
+  "negative regulation of viral genome replication",
+  "DNA unwinding involved in DNA replication",
+  "positive regulation of chromosome separation"
+)
+
+
+list1<- intersect(terms1, GSEA_2D_ctrl_vs_Stiff_ctrl@result$Description)
+list2<- intersect(terms2, GSEA_2D_stim_vs_Stiff_stim@result$Description)
+
+available_terms <- GSEA_2D_ctrl_vs_Stiff_ctrl@result$Description
+missing_terms <- setdiff(tolower(terms1), tolower(available_terms))
+matching_terms <- intersect(tolower(terms1), tolower(available_terms))
+list1<- intersect(terms1, GSEA_2D_ctrl_vs_Stiff_ctrl@result$Description)
+```
+
+#example
+```{r}
+dotplot(GSEA_2D_stim_vs_Stiff_stim, showCategory=10, split=".sign", font=12, title="2D-ctrl vs Stiff-ctrl") + facet_grid(.~.sign)
+ggsave(paste0(dir.gse,"/GSEA_2D-ctrl_vs_Soft-ctrl.png"), height=6, width=6, dpi=600)
+
+```
+
+```{r}
+save_gsea_dotplot <- function(object, showCategory, title) {
+  # Compute the dynamic height based on the number of terms
+  num_terms <- length(showCategory)
+  height <- 2 + (num_terms / 4)
+  
+  # Modify NES values by multiplying by -1 to invert activated/suppressed
+  object@result$NES <- -1 * object@result$NES
+  
+  # Create the dotplot using the updated NES values and .sign column
+  p <- dotplot(object, showCategory=showCategory, split=".sign", font=12, title=title) +
+    facet_grid(.~.sign)
+  
+  # Construct the filename
+  filename <- paste0(dir.gse, "/GSEA_", gsub(" ", "_", title), "_inverted.png")
+  
+  # Save the plot
+  ggsave(filename, plot=p, height=height, width=6, dpi=600)
+  
+  return(p)  # Optionally, return the plot object if needed
+}
+
+```
+
+
+```{r}
+# Example of using the function
+save_gsea_dotplot(GSEA_2D_ctrl_vs_Stiff_ctrl, terms1, "Stiff-ctrl vs 2D-ctrl")
+save_gsea_dotplot(GSEA_2D_stim_vs_Stiff_stim, terms2, "Stiff-stim vs 2D-stim")
+
+```
+
+
+#PCA
+```{r}
+rld<-rlogTransformation(dds_n)
+        
+pcaData <- plotPCA(rld, intgroup = c("condition"), returnData=T)
+
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+pcaData$condition <- factor(pcaData$condition, levels = conditions_order)
+
+ggplot(pcaData, aes(PC1, PC2, color= condition), order=T) +
+  geom_point(size=4) +
+  xlab(paste0("PC 1: ",percentVar[1],"% variance")) +
+  ylab(paste0("PC 2: ",percentVar[2],"% variance"))+
+  scale_color_manual(values=custom_colors, labels = custom_labels)+ 
+  theme_minimal() +
+  labs(color = "Condition")+
+  theme(axis.title=element_text(size=18), axis.text=element_text(size=14), legend.text=element_text(size=14), legend.title=element_text(size=14)) 
+
+ggsave(paste0(dir,"/PCAplot.png"), height=3, width=5, dpi=600)
+
+```
+
+
+
+
